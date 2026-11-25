@@ -1,0 +1,32 @@
+local ContentProvider = game:GetService("ContentProvider")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local animationPreloader = {}
+
+function animationPreloader:Init()
+
+	local assetsToPreload = {}
+
+	local assetsFolder = ReplicatedStorage:WaitForChild("Assets")
+	local animationsFolder = assetsFolder:WaitForChild("Animations")
+	local combatfolder = assetsFolder:WaitForChild("Combat")
+	for _, anim in pairs(animationsFolder:GetDescendants()) do
+		if anim:IsA("Animation") then
+			table.insert(assetsToPreload, anim)
+		end
+	end
+	for _, anim in pairs(combatfolder:GetDescendants()) do
+		if anim:IsA("Animation") then
+			table.insert(assetsToPreload, anim)
+		end
+	end
+
+	if #assetsToPreload > 0 then
+		ContentProvider:PreloadAsync(assetsToPreload)
+	end
+
+	return true
+end
+
+return animationPreloader

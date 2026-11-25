@@ -1,0 +1,155 @@
+local module = {}
+
+local mhitbox = require(script.MuchachoHitbox)
+local StateMachineService = require(game:GetService("ServerScriptService").Scripts.Services:WaitForChild("StatemachineService"))
+
+local velocityPrediction = true
+local predictionTime = 0.1
+
+
+local function GetPlayerFromCharacter(char: Model): Player?
+	local Players = game:GetService("Players")
+	for _, player in pairs(Players:GetPlayers()) do
+		if player.Character == char then
+			return player
+		end
+	end
+	return nil
+end
+
+local function visualize(cframe: CFrame, size: Vector3)
+	local part = Instance.new("Part")
+	part.Size = size
+	part.CFrame = cframe
+	part.Color = Color3.fromRGB(255, 0, 0)
+	part.Transparency = 0.5
+	part.Anchored = true
+	part.CanCollide = false
+	part.CanQuery = false
+	part.Parent = workspace
+	game:GetService("Debris"):AddItem(part, 0.5)
+end
+
+
+function module.InstantHitbox(character: Model, config: {
+	Size: Vector3?,
+	Distance: number?,
+	OnHit: ((character: Model) -> ())?,
+	VelocityPrediction: boolean?,
+	MaxExtension: number?,
+	})
+	local size = config.Size or Vector3.new(6, 5, 6)
+	local distance = config.Distance or 5
+	local onHit = config.OnHit
+	local usePrediction = if config.VelocityPrediction ~= nil then config.VelocityPrediction else velocityPrediction
+	local maxExtension = config.MaxExtension or 6 -- studs, either direction
+
+	local overlapParams = OverlapParams.new()
+	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+	overlapParams.FilterDescendantsInstances = { character }
+
+	local rootPart = character.HumanoidRootPart
+
+	local forward = rootPart.CFrame.LookVector
+	local forwardSpeed = rootPart.AssemblyLinearVelocity:Dot(forward)
+
+	local extension = 0
+	if usePrediction then
+		extension = math.clamp(forwardSpeed * predictionTime, -maxExtension, maxExtension)
+	end
+
+	local adjustedSize = Vector3.new(size.X, size.Y, size.Z + math.abs(extension))
+	local centerDistance = distance + (extension / 2)
+
+	local hitboxCFrame = rootPart.CFrame * CFrame.new(0, 0, -centerDistance)
+
+	if game.ReplicatedStorage.Configuration.Debugger.Value then
+		visualize(hitboxCFrame, adjustedSize)
+	end
+
+	local hitList = {}
+	local parts = workspace:GetPartBoundsInBox(hitboxCFrame, adjustedSize, overlapParams)
+	for _, part in ipairs(parts) do
+		local hitCharacter = part.Parent
+		if hitList[hitCharacter] then continue end
+		if not hitCharacter:IsDescendantOf(game.Workspace._World.Entities) then continue end
+		local humanoid = hitCharacter:FindFirstChildOfClass("Humanoid")
+		if not humanoid then continue end
+		hitList[hitCharacter] = true
+		if onHit then
+			onHit(hitCharacter)
+		end
+	end
+end
+
+function module.MultiHitbox(character: Model, config: {
+	Size: Vector3?,
+	Distance: number?,
+	Duration: number?,
+	HitDelay: number?,
+	OnHit: ((character: Model) -> ())?,
+	Visualize: boolean?,
+	})
+	local size = config.Size or Vector3.new(6, 5, 6)
+	local distance = config.Distance or 5
+	local duration = config.Duration or 1
+	local hitDelay = config.HitDelay or 0.5
+	local onHit = config.OnHit
+
+	local overlapparams = OverlapParams.new()
+	overlapparams.FilterType = Enum.RaycastFilterType.Exclude
+	overlapparams.FilterDescendantsInstances = { character }
+
+	local hitbox = mhitbox.CreateHitbox()
+	hitbox.Size = size
+	hitbox.CFrame = character.HumanoidRootPart
+	hitbox.OverlapParams = overlapparams
+	hitbox.Offset = CFrame.new(0, 0, -distance / 2)
+	local visualize = game.ReplicatedStorage.Configuration.Debugger.Value
+	hitbox.Visualizer = visualize
+
+	local hitList = {}
+	local active = true
+
+	local connection = hitbox.Touched:Connect(function(hit, humanoid)
+		if not active then return end
+		if not humanoid.Parent:IsDescendantOf(game.Workspace._World.Entities) then return end
+
+		local hitCharacter = humanoid.Parent
+		if hitList[hitCharacter] then return end
+		hitList[hitCharacter] = true
+
+		task.delay(hitDelay, function()
+			hitList[hitCharacter] = nil
+		end)
+
+		if onHit then
+			onHit(hitCharacter)
+		end
+	end)
+
+	local stunCheck = task.spawn(function()
+		while active do
+			task.wait(0.01)
+			if character and StateMachineService:Has("Stunned", character) then
+				active = false
+				hitbox:Stop()
+				connection:Disconnect()
+				connection = nil
+				break
+			end
+		end
+	end)
+
+	hitbox:Start()
+
+	task.delay(duration, function()
+		active = false
+		hitbox:Stop()
+		connection:Disconnect()
+		connection = nil
+		task.cancel(stunCheck)
+	end)
+end
+
+return module
