@@ -1,0 +1,1450 @@
+local NetworkService : ModuleScript
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Debris = game:GetService("Debris")
+local EnergyService = require(game.ServerScriptService.Scripts.Services.EnergyService)
+local StateValidation = require(game.ServerScriptService.Scripts.Services.StatemachineService.StateValidation)
+local HitHumanoidService = require(game.ServerScriptService.Scripts.Services.HitHumanoid)
+local RagdollService = require(game.ServerScriptService.Scripts.Services.RagdollService)
+
+local assets = game.ReplicatedStorage.Assets
+local movementAnimations = assets.Animations.Movement
+local StateMachineService
+local CooldownService
+local DataService
+
+local sprintSessions: {
+	[Player]: {
+		originalWalkSpeed: number,
+		thread: thread,
+		stageThread: thread?,
+		sprintEffect: Instance?,
+	}
+} = {}
+
+local config = {
+	dashCooldown = 2,
+	sprintStage1Speed = 60,
+	sprintStage2Speed = 80,
+	sprintStage2RampTime = 2,
+	sprintStage1AnimSpeed = 1.5,
+	sprintStage2AnimSpeed = 2,
+	dashIframeTime = .2,
+	flashstepDuration = 0.22,
+	flashstepIframeTime = 0.22,
+	flashstepVfxLeadTime = 0.1,
+	flashstepKickAboveHeight = 9,
+	flashstepKickHorizontalOffset = 0.5,
+	flashstepKickOffset = 3.5,
+	flashstepKickContact = 0.25,
+	flashstepAerialHeight = 30,
+	flashstepAerialDuration = 6,
+	flashstepKickVictimStun = 0.6,
+	flashstepApproachCooldown = 1,
+	flashstepKickDamage = 8,
+	flashstepSpikeDamage = 12,
+	flashstepKickHitstun = 0.5,
+	flashstepAerialCooldown = 1,
+	flashstepRange = 100,
+	flashstepWindup = 0.25,
+	flashstepWindupSpeed = 80,
+	flashstepTargetIframeTime = 0.4,
+	flashstepBehindOffset = 2.5,
+	flashstepEnergyCost = 25,
+	flashstepArriveDistance = 6,
+	flashstepCritWindow = 1,5,
+	flashstepSpikeCooldown = 1,
+	flashstepSpikeAboveHeight = 14,
+	flashstepSpikeContact = 0.2,
+	flashstepSpikeDownSpeed = 150,
+	flashstepSpikeStun = 0.75,
+	sprintDrainPerSec = 9,
+	sprintMinStartEnergy = 15,
+	sprintCloneInterval = 0.075,
+	sprintCloneDuration = 0.15,
+	sprintCloneFade = 0.15,
+	sprintCloneTrans = 0.9,
+	sprintCloneRainbowHueStep = 0.08,
+	flashstepSprintEnergy = 15,
+
+	sprintClashRadius = 9,
+	sprintClashOpposedDot = -0.4,
+	sprintClashApproachDot = 0.3,
+	sprintClashMinStage = 1,
+}
+
+local MovementService = {}
+
+local ClashService = nil
+local function getClashService()
+	if not ClashService then
+		ClashService = require(game.ServerScriptService.Scripts.Services.ClashService)
+	end
+	return ClashService
+end
+
+local function horizontalDirection(v: Vector3): Vector3
+	local f = Vector3.new(v.X, 0, v.Z)
+	return if f.Magnitude > 0.001 then f.Unit else Vector3.new(0, 0, -1)
+end
+
+local function findSprintClashPartner(character: Model, root: BasePart): Model?
+	local world = workspace:FindFirstChild("_World")
+	local entities = world and world:FindFirstChild("Entities")
+	if not entities then return nil end
+
+	local facing = horizontalDirection(root.CFrame.LookVector)
+
+	for _, other in ipairs(entities:GetChildren()) do
+		if other == character or not other:IsA("Model") then continue end
+		if not other:GetAttribute("Sprinting") then continue end
+		if other:GetAttribute("Clashing") then continue end
+		if (other:GetAttribute("SprintStage") or 1) < config.sprintClashMinStage then continue end
+
+		local otherRoot = other:FindFirstChild("HumanoidRootPart")
+		if not otherRoot or not otherRoot:IsA("BasePart") then continue end
+
+		local delta = otherRoot.Position - root.Position
+		if delta.Magnitude > config.sprintClashRadius then continue end
+		if facing:Dot(horizontalDirection(otherRoot.CFrame.LookVector)) > config.sprintClashOpposedDot then continue end
+		if facing:Dot(horizontalDirection(delta)) < config.sprintClashApproachDot then continue end
+
+		return other
+	end
+	return nil
+end
+
+local runTracks = {}
+local dashTracks = {}
+local flashstepTransparency = {}
+
+local function getFightingStyle(player: Player): string?
+	local fightingStyle = player:GetAttribute("FightingStyle")
+	if fightingStyle and fightingStyle ~= "" then
+		return fightingStyle
+	end
+
+	if not DataService then
+		return nil
+	end
+
+	local ok, data = pcall(function()
+		return DataService:get(player)
+	end)
+
+	if ok and data and data.Weapon and data.Weapon ~= "" then
+		return data.Weapon
+	end
+
+	return nil
+end
+
+local function getStyleAnimation(weaponName: string, animationName: string): Animation?
+	local combatFolder = assets.Combat:FindFirstChild(weaponName)
+	if not combatFolder then return nil end
+
+	local otherFolder = combatFolder:FindFirstChild("Other")
+	if not otherFolder then return nil end
+
+	return otherFolder:FindFirstChild(animationName)
+end
+
+local function hasFlashstep(player: Player): boolean
+	if player:GetAttribute("Flashstep") == true then
+		return true
+	end
+
+	if not DataService then
+		return false
+	end
+
+	local ok, data = pcall(function()
+		return DataService:get(player)
+	end)
+
+	return ok and data and data.Flashstep == true
+end
+
+local function setFlashstepEnabled(player: Player, enabled: boolean)
+	player:SetAttribute("Flashstep", enabled)
+
+	if not DataService then
+		return
+	end
+
+	pcall(function()
+		DataService:set(player, "Flashstep", enabled)
+	end)
+end
+
+local sprintEffectPoolSize = 10
+local sprintEffectPool: { Instance } = {}
+
+local function setSprintAnimationSpeed(session, multiplier: number)
+	if session.sprintTrack then
+		session.sprintTrack:AdjustSpeed(multiplier)
+	end
+end
+
+local function getSprintEffect(parent: Instance): Instance?
+	for i = #sprintEffectPool, 1, -1 do
+		local vfx = sprintEffectPool[i]
+		if vfx and vfx.Parent == nil then
+			table.remove(sprintEffectPool, i)
+			local weld = vfx:FindFirstChildOfClass("Weld", true) or vfx:FindFirstChildWhichIsA("Motor6D", true)
+			if weld then
+				weld.Part1 = nil
+				weld.Enabled = false
+			end
+			local success = pcall(function()
+				vfx.Parent = parent
+			end)
+			if success then
+				return vfx
+			else
+				vfx:Destroy()
+			end
+		end
+	end
+
+	local asset = assets.VFX and assets.VFX.Combat and assets.VFX.Combat:FindFirstChild("Rushdown")
+
+	local clone = asset:Clone()
+	clone.Parent = parent
+	return clone
+end
+
+local function setRunAnimationSpeed(character: Model, multiplier: number)
+	local track = runTracks[character]
+	if track then
+		track:AdjustSpeed(multiplier)
+	end
+end
+
+local function attachSprintEffect(vfx: Instance, rootPart: BasePart): boolean
+	local part = vfx:IsA("Model") and vfx.PrimaryPart or vfx
+	if not part then return false end
+
+	local weld = part:FindFirstChildOfClass("Weld") or part:FindFirstChildWhichIsA("Motor6D")
+	if not weld then return false end
+
+	local success = pcall(function()
+		weld.Part0 = part
+		weld.Part1 = rootPart
+		weld.Enabled = true
+	end)
+	if not success then return false end
+
+	for _, p in ipairs(vfx:IsA("Model") and vfx:GetDescendants() or { vfx }) do
+		if p:IsA("ParticleEmitter") then
+			p.Enabled = true
+		end
+	end
+
+	return true
+end
+
+local function releaseSprintEffect(vfx: Instance)
+	local weld = vfx:FindFirstChildOfClass("Weld", true) or vfx:FindFirstChildWhichIsA("Motor6D", true)
+	if weld then
+		weld.Part1 = nil
+		weld.Enabled = false
+	end
+
+	for _, part in ipairs(vfx:IsA("Model") and vfx:GetDescendants() or { vfx }) do
+		if part:IsA("ParticleEmitter") then
+			part.Enabled = false
+		end
+	end
+
+	vfx.Parent = nil
+
+	if #sprintEffectPool < sprintEffectPoolSize then
+		table.insert(sprintEffectPool, vfx)
+	else
+		vfx:Destroy()
+	end
+end
+
+function MovementService:StopSprint(player: Player)
+	local session = sprintSessions[player]
+	if not session then return end
+	sprintSessions[player] = nil
+
+	if session.thread and session.thread ~= coroutine.running() then
+		task.cancel(session.thread)
+	end
+
+	if session.stageThread then
+		task.cancel(session.stageThread)
+	end
+
+	if session.sprintEffect then
+		releaseSprintEffect(session.sprintEffect)
+	end
+
+	if session.sound then
+		session.sound:Stop()
+		session.sound:Destroy()
+		session.sound = nil
+	end
+
+	if session.sprintTrack then
+		session.sprintTrack:AdjustSpeed(1)
+		session.sprintTrack:Stop(0.1)
+		session.sprintTrack = nil
+	end
+
+	StateMachineService:Remove("Sprinting", player)
+
+	local character = player.Character
+	if character then
+		character:SetAttribute("Sprinting", false)
+		character:SetAttribute("SprintStage", nil)
+
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			humanoid.WalkSpeed = session.originalWalkSpeed
+		end
+
+		if session.wasRunning and humanoid and humanoid.MoveDirection.Magnitude > 0.05 then
+			MovementService:HandleRun({}, player)
+		end
+	end
+end
+
+local function resolveRunAnimation(player: Player): Animation
+	if StateMachineService:Has("CombatToggle", player) then
+		local weaponName = getFightingStyle(player)
+		local weaponRunAnimation = weaponName and getStyleAnimation(weaponName, "Run")
+		if weaponRunAnimation then
+			return weaponRunAnimation
+		end
+	end
+	return movementAnimations.Run
+end
+
+function MovementService:HandleSprintBurst(data, player)
+	if not data then return end
+
+	if data.Active == 0 then
+		self:StopSprint(player)
+		return
+	end
+
+	if data.Active ~= 1 or (player.Character and player.Character:GetAttribute("ClimbingActive")) then return end
+	if sprintSessions[player] then return end
+
+	local character = player.Character
+	if not character then return end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or humanoid.Health <= 0 or not root then return end
+
+	if not StateValidation:CanDash(player) then return end
+	if EnergyService:GetEnergy(character) < config.sprintMinStartEnergy then return end
+
+	local wasRunning = StateMachineService:Has("Run", player)
+	if wasRunning then
+		if runTracks[character] then
+			runTracks[character]:Stop(0.15)
+			runTracks[character] = nil
+		end
+		StateMachineService:Remove("Run", player)
+		NetworkService:FireClient("Action/VFX", player, {
+			VFX = "Run",
+			Data = { Enabled = false }
+		})
+	end
+
+	local session = {
+		originalWalkSpeed = humanoid.WalkSpeed,
+		thread = nil :: thread?,
+		stageThread = nil :: thread?,
+		sprintEffect = nil :: Instance?,
+		sprintTrack = nil :: AnimationTrack?,
+		wasRunning = wasRunning,
+		sound = nil :: Sound?,
+	}
+	sprintSessions[player] = session
+
+	StateMachineService:Add("Sprinting", player)
+	character:SetAttribute("Sprinting", true)
+	character:SetAttribute("SprintStage", 1)
+	humanoid.WalkSpeed = config.sprintStage1Speed * (humanoid.Parent:GetAttribute("StatsSpeedMultiplier") or 1) * (humanoid.Parent:GetAttribute("Frozen") and .5 or 1)
+
+	local ok, track = pcall(function()
+		local anim = resolveRunAnimation(player)
+		local t = humanoid.Animator:LoadAnimation(anim)
+		t.Priority = Enum.AnimationPriority.Action
+		t:Play(0.15)
+		return t
+	end)
+	if ok then
+		session.sprintTrack = track
+		setSprintAnimationSpeed(session, config.sprintStage1AnimSpeed)
+	end
+
+	local sound = Instance.new("Sound")
+	sound.Name = "SprintLoop"
+	sound.SoundId = "rbxassetid://135390156684993"
+	sound.Looped = true
+	sound.Parent = root
+	sound:Play()
+	session.sound = sound
+
+	local effectParent = workspace:FindFirstChild("_World") and workspace._World:FindFirstChild("Debris") or workspace
+	local sprintEffect = getSprintEffect(effectParent)
+
+	local fullSpeedEmitter: ParticleEmitter? = nil
+
+	if sprintEffect then
+		local attachment = sprintEffect:FindFirstChild("Attachment")
+		fullSpeedEmitter = attachment and attachment:FindFirstChild("Full") :: ParticleEmitter?
+		if fullSpeedEmitter then
+			fullSpeedEmitter.Enabled = false
+		end
+
+		NetworkService:FireAllClients("VFX/Sound", {
+			Target   = character,
+			SoundID  = "rbxassetid://115866657746044",
+			Volume   = 1,
+			Pitch    = 1,
+			IsGlobal = false,
+		})
+
+		if attachSprintEffect(sprintEffect, root) then
+			session.sprintEffect = sprintEffect
+		else
+			releaseSprintEffect(sprintEffect)
+			sprintEffect = nil
+		end
+	end
+
+	session.stageThread = task.delay(config.sprintStage2RampTime, function()
+		if sprintSessions[player] ~= session then return end
+		if not character.Parent or humanoid.Health <= 0 then return end
+
+		character:SetAttribute("SprintStage", 2)
+		if fullSpeedEmitter then
+			fullSpeedEmitter.Enabled = true
+		end
+
+		if session.sound and session.sound.Parent then
+			session.sound.SoundId = "rbxassetid://75628596336789"
+			session.sound:Play()
+		end
+
+		NetworkService:FireAllClients("Action/VFX", {
+			VFX = "ScreenFlash",
+			Data = {
+				Target = character,
+				Rainbow = true,
+				Duration = 0.45,
+				HueCyclesPerSecond = 2.5,
+			}
+		})
+
+		NetworkService:FireAllClients("VFX/Sound", {
+			Target   = character,
+			SoundID  = "rbxassetid://139924887231443",
+			Volume   = 1,
+			Pitch    = 1,
+			IsGlobal = false,
+		})
+
+		humanoid.WalkSpeed = config.sprintStage2Speed * (humanoid.Parent:GetAttribute("StatsSpeedMultiplier") or 1) * (humanoid.Parent:GetAttribute("Frozen") and .5 or 1)
+		setSprintAnimationSpeed(session, config.sprintStage2AnimSpeed)
+	end)
+
+	session.thread = task.spawn(function()
+		local energyDrain = 0
+		local stillTime = 0
+		local cloneElapsed = 0
+		local rainbowHue = 0
+		local stopDelay = 0
+		local updateInterval = 0.05
+
+		while true do
+			task.wait(updateInterval)
+
+			if not character.Parent or humanoid.Health <= 0 then break end
+
+			local dominant = player:GetAttribute("DominantState")
+			if dominant == "Stunned" or dominant == "TrueStunned"
+				or dominant == "Ragdoll" or dominant == "Dead" then
+				break
+			end
+
+			energyDrain += config.sprintDrainPerSec * updateInterval
+			if energyDrain >= 1 then
+				local whole = math.floor(energyDrain)
+				energyDrain -= whole
+				if not EnergyService:SpendEnergy(character, whole) then
+					break
+				end
+			end
+
+			cloneElapsed += updateInterval
+			if cloneElapsed >= config.sprintCloneInterval then
+				cloneElapsed = 0
+
+				local stage = character:GetAttribute("SprintStage") or 1
+				local fillColor, outlineColor
+
+				if stage >= 2 then
+					rainbowHue = (rainbowHue + config.sprintCloneRainbowHueStep) % 1
+					local hueColor = Color3.fromHSV(rainbowHue, 1, 1)
+					fillColor = hueColor
+					outlineColor = hueColor
+				else
+					fillColor = Color3.fromRGB(0, 0, 0)
+					outlineColor = Color3.fromRGB(0, 0, 0)
+				end
+
+				NetworkService:FireAllClients("Action/VFX", {
+					VFX = "ClonePlayer",
+					Data = {
+						Target = character,
+						Duration = config.sprintCloneDuration,
+						FadeOutTime = config.sprintCloneFade,
+						Trans = config.sprintCloneTrans,
+						HighlightFillColor = fillColor,
+						HighlightFillTrans = 0.3,
+						HighlightOutlineColor = outlineColor,
+						HighlightOutlineTrans = 0.1,
+					}
+				})
+			end
+
+			if not StateValidation:CanRun(player) then
+				MovementService:StopSprint(player)
+				break
+			end
+
+			if character:GetAttribute("Clashing") then
+				break
+			end
+			if (character:GetAttribute("SprintStage") or 1) >= config.sprintClashMinStage then
+				local partner = findSprintClashPartner(character, root)
+				if partner then
+					local ok, began = pcall(function()
+						return getClashService().TryBegin(character, partner)
+					end)
+					if not ok then
+						warn("[MovementService] sprint clash failed:", began)
+					elseif began then
+						local partnerPlayer = Players:GetPlayerFromCharacter(partner)
+						if partnerPlayer then
+							MovementService:StopSprint(partnerPlayer)
+						end
+						break
+					end
+				end
+			end
+
+			if humanoid.MoveDirection.Magnitude < 0.05 then
+				stillTime += updateInterval
+				if stillTime >= stopDelay then
+					break
+				end
+			else
+				stillTime = 0
+			end
+		end
+
+		MovementService:StopSprint(player)
+	end)
+end
+
+local function getGiverPart(giver: Instance?): BasePart?
+	if not giver then
+		return nil
+	end
+
+	if giver:IsA("BasePart") then
+		return giver
+	end
+
+	if giver:IsA("Model") and giver.PrimaryPart then
+		return giver.PrimaryPart
+	end
+
+	return giver:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function hookFlashstepGiver(giver: Instance?)
+	local part = getGiverPart(giver)
+	if not part then
+		return
+	end
+
+	local clickDetector = part:FindFirstChildOfClass("ClickDetector") or Instance.new("ClickDetector")
+	clickDetector.MaxActivationDistance = 16
+	clickDetector.Parent = part
+
+	clickDetector.MouseClick:Connect(function(player)
+		setFlashstepEnabled(player, true)
+	end)
+end
+
+local function setupFlashstepGiver()
+	hookFlashstepGiver(workspace:FindFirstChild("FlashstepGiver") or workspace:FindFirstChild("Flashstep Giver"))
+
+	workspace.ChildAdded:Connect(function(child)
+		if child.Name == "FlashstepGiver" or child.Name == "Flashstep Giver" then
+			hookFlashstepGiver(child)
+		end
+	end)
+end
+
+local function setCharacterInvisible(character: Model, invisible: boolean)
+
+	local records = flashstepTransparency[character]
+
+	if invisible then
+
+		if records then
+			return
+		end
+
+		records = {}
+		flashstepTransparency[character] = records
+
+		for _, object in character:GetDescendants() do
+			if object:IsA("BasePart") then
+				records[object] = object.Transparency
+				object.Transparency = 1
+			elseif object:IsA("Decal") then
+				records[object] = object.Transparency
+				object.Transparency = 1
+			end
+		end
+
+		return
+	end
+
+	if not records then
+		return
+	end
+
+	for object, transparency in records do
+		if object and object.Parent then
+			object.Transparency = transparency
+		end
+	end
+
+	flashstepTransparency[character] = nil
+end
+
+local function cleanupFlashstep(player: Player, character: Model)
+	setCharacterInvisible(character, false)
+	StateMachineService:Remove("Flashstep", player)
+end
+
+function MovementService:HandleFient(data, player)
+	if not data then return end
+	if not player.Character then return end
+	if not StateValidation:CanFient(player) then return end
+	if not StateMachineService:Has("Dash", player) then return end
+	if CooldownService:IsOnCD(player, "Fient") then return end
+
+	CooldownService:SetCD(player, "Fient", 1)
+	StateMachineService:Add("Stunned", player, 0.25)
+	NetworkService:FireAllClients(	"Movement/DashCancel", {
+	})
+	local character = player.Character
+	local humanoid: Humanoid = character:FindFirstChild("Humanoid")
+	if not humanoid then return end
+
+	if runTracks[character] then
+		runTracks[character]:Stop(0.25)
+		runTracks[character] = nil
+		StateMachineService:Remove("Run", player)
+		NetworkService:FireClient("Action/VFX", player, {
+			VFX = "Run",
+			Data = { Enabled = false }
+		})
+	end
+
+	NetworkService:FireAllClients("Action/VFX", {
+		VFX = "ClonePlayer",
+		Data = {
+			Target      =  character,
+			Duration    = 0.5,
+			FadeOutTime = 0.2,
+			Trans       = 0.6,
+			HighlightFillColor    = Color3.fromRGB(40, 39, 39),
+			HighlightFillTrans    = 0.5,
+			HighlightOutlineColor = Color3.fromRGB(0, 0, 0),
+			HighlightOutlineTrans = 0.5,
+		}
+	})
+
+	if dashTracks[character] then
+		dashTracks[character]:Stop(0.15)
+		dashTracks[character] = nil
+		StateMachineService:Remove("Dash", player)
+		StateMachineService:Remove("Iframe", player)
+	end
+
+	if flashstepTransparency[character] then
+		StateMachineService:Remove("Dash", player)
+		StateMachineService:Remove("Iframe", player)
+		cleanupFlashstep(player, character)
+	end
+
+end
+
+function MovementService:HandleRun(data, player)
+ if player.Character and player.Character:GetAttribute("ClimbingActive") then return end
+	if not data then return end
+	if not player.Character then return end
+	local character = player.Character
+	local humanoid: Humanoid = character:FindFirstChild("Humanoid")
+	if not humanoid then return end
+	local connection
+	local function stopRun()
+		if runTracks[character] then
+			runTracks[character]:Stop(0.2)
+			runTracks[character] = nil
+		end
+		if connection then
+			connection:Disconnect()
+			connection = nil
+		end
+		StateMachineService:Remove("Run", player)
+		NetworkService:FireClient("Action/VFX", player,{
+			VFX = "Run",
+			Data = { Enabled = false }
+		})
+
+	end
+
+	if not StateValidation:CanRun(player) then return end
+	if humanoid.MoveDirection == Vector3.new(0, 0, 0) then return end
+
+	StateMachineService:Add("Run", player)
+
+	local currentRunAnimation = resolveRunAnimation(player)
+	local track: AnimationTrack = humanoid.Animator:LoadAnimation(currentRunAnimation)
+	track.Priority = Enum.AnimationPriority.Action
+	track:Play(0.2)
+	runTracks[character] = track
+	NetworkService:FireClient("Action/VFX", player,{
+		VFX = "Run",
+		Data = { Enabled = true }
+	})
+
+	task.spawn(function()
+		connection = player:GetAttributeChangedSignal("DominantState"):Connect(function()
+			if player:GetAttribute("DominantState") == "Stunned" or player:GetAttribute("DominantState") == "Blocking" or player:GetAttribute("DominantState") == "Attacking" then
+				stopRun()
+				connection = nil
+			end
+		end)
+
+		while runTracks[character] do
+			if character:GetAttribute("ClimbingActive") or humanoid.MoveDirection == Vector3.new(0, 0, 0) then
+				stopRun()
+				break
+			end
+
+			local desiredRunAnimation = resolveRunAnimation(player)
+			if desiredRunAnimation ~= currentRunAnimation and runTracks[character] then
+				local oldTrack = runTracks[character]
+				local newTrack: AnimationTrack = humanoid.Animator:LoadAnimation(desiredRunAnimation)
+				newTrack.Priority = Enum.AnimationPriority.Action
+				newTrack:Play(0.15)
+				oldTrack:Stop(0.15)
+				runTracks[character] = newTrack
+				currentRunAnimation = desiredRunAnimation
+			end
+
+			task.wait(0.1)
+		end
+	end)
+
+end
+
+local function playFlashstepBurst(character: Model)
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if not root then return end
+	local origin = root.Position
+
+	task.spawn(function()
+		for _ = 1, 8 do
+			NetworkService:FireAllClients("Action/VFX", {
+				VFX = "ClonePlayer",
+				Data = {
+					CastPosition = origin,
+					Target = character,
+					Duration = 0.2,
+					FadeOutTime = 0.2,
+					Trans = 0.9,
+					HighlightFillColor = Color3.fromRGB(0, 0, 0),
+					HighlightFillTrans = 0.2,
+					HighlightOutlineColor = Color3.fromRGB(0, 0, 0),
+					HighlightOutlineTrans = 0.2,
+				}
+			})
+			task.wait(0.05)
+		end
+	end)
+
+	local sizeScale = math.clamp(2 / 8, 0.25, 1.75)
+	NetworkService:FireAllClients("VFX/CameraShake", {
+		Preset = "Bump",
+		Origin = origin,
+		MaxDistance = 50,
+		Intensity = sizeScale,
+		Frequency = sizeScale,
+		Duration = 0.1,
+	})
+
+	NetworkService:FireAllClients("VFX/MeshTween", {
+		FolderName = "Flashstep", MeshName = "Shockwave",
+		StartPosition = Vector3.new(origin.X, origin.Y - 2.3, origin.Z),
+		Orientation = Vector3.new(0, 0, 180),
+		RotationSpeed = Vector3.new(0, 360, 0),
+		StartSize = Vector3.new(8.415, 1, 9.599),
+		EndSize = Vector3.new(15.631, 1.25, 19.954),
+		StartTransparency = 0, EndTransparency = 1,
+		Duration = 1, SizeSpeed = Vector3.new(6, 6, 6),
+	})
+
+	NetworkService:FireAllClients("VFX/MeshTween", {
+		FolderName = "Flashstep", MeshName = "Whirl",
+		StartPosition = Vector3.new(origin.X, origin.Y - 0.014, origin.Z),
+		Orientation = Vector3.new(0, 0, 180),
+		RotationSpeed = Vector3.new(0, 360, 0),
+		StartSize = Vector3.new(7.09, 0.001, 7.09),
+		EndSize = Vector3.new(7.09, 7, 7.09),
+		StartTransparency = 0, EndTransparency = 1,
+		Duration = 1.5, SizeSpeed = Vector3.new(10, 10, 10),
+	})
+
+	NetworkService:FireAllClients("VFX/MeshTween", {
+		FolderName = "Flashstep", MeshName = "Spike1",
+		StartPosition = Vector3.new(origin.X, origin.Y - 0.014, origin.Z),
+		Orientation = Vector3.new(0, 0, 0),
+		RotationSpeed = Vector3.new(0, 360, 0),
+		StartSize = Vector3.new(5, 0.001, 5),
+		EndSize = Vector3.new(7.09, 7, 7.09),
+		StartTransparency = 0, EndTransparency = 1,
+		Duration = 1, SizeSpeed = Vector3.new(0, 10, 0),
+	})
+
+	NetworkService:FireAllClients("VFX/MeshTween", {
+		FolderName = "Flashstep", MeshName = "Spike2",
+		StartPosition = Vector3.new(origin.X, origin.Y - 0.014, origin.Z),
+		Orientation = Vector3.new(0, 0, 0),
+		RotationSpeed = Vector3.new(0, 360, 0),
+		StartSize = Vector3.new(8.368, 0.001, 8.368),
+		EndSize = Vector3.new(8.368, 8.368, 8.368),
+		StartTransparency = 0, EndTransparency = 1,
+		Duration = 1, SizeSpeed = Vector3.new(10, 10, 10),
+	})
+
+	NetworkService:FireAllClients("VFX/Sound", {
+		Target = character,
+		SoundID = "rbxassetid://108156925383225",
+		Volume = 1,
+		Pitch = 1,
+		IsGlobal = false,
+	})
+end
+
+function MovementService:HandleSpikeKick(player, character, root, humanoid, target, targetRoot)
+	if CooldownService:IsOnCD(player, "FlashStepCTRL3") then return end
+	if not EnergyService:SpendEnergy(character, config.flashstepEnergyCost) then return end
+	CooldownService:SetCD(player, "FlashStepCTRL3", config.flashstepSpikeCooldown)
+	StateMachineService:Add("Iframe", player, config.flashstepTargetIframeTime)
+
+	local approach = root.Position - targetRoot.Position
+	approach = Vector3.new(approach.X, 0, approach.Z)
+	approach = if approach.Magnitude > 0.001 then approach.Unit else Vector3.new(0, 0, 1)
+	local spikePosition = targetRoot.Position
+		+ approach * config.flashstepKickHorizontalOffset
+		+ Vector3.new(0, config.flashstepSpikeAboveHeight, 0)
+
+	local lookPoint = Vector3.new(targetRoot.Position.X, spikePosition.Y, targetRoot.Position.Z)
+	if (lookPoint - spikePosition).Magnitude < 0.05 then
+
+		local flat = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+		flat = if flat.Magnitude > 0.001 then flat.Unit else Vector3.new(0, 0, -1)
+		lookPoint = spikePosition + flat
+	end
+	root.CFrame = CFrame.new(spikePosition, lookPoint)
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	setCharacterInvisible(character, false)
+	playFlashstepBurst(character)
+
+	local kickTrack
+	pcall(function()
+		kickTrack = humanoid.Animator:LoadAnimation(movementAnimations.BackDash)
+		kickTrack.Priority = Enum.AnimationPriority.Action2
+		kickTrack:Play(0.05)
+	end)
+	NetworkService:FireAllClients("VFX/Sound", {
+		Target = character,
+		SoundID = "rbxassetid://108156925383225",
+		Volume = 1,
+		Pitch = 0.8,
+		IsGlobal = false,
+	})
+
+	task.delay(config.flashstepSpikeContact, function()
+		if not character.Parent or not root.Parent or humanoid.Health <= 0 then return end
+		if not target.Parent or not targetRoot.Parent then return end
+		local targetHumanoid = target:FindFirstChildOfClass("Humanoid")
+		if not targetHumanoid or targetHumanoid.Health <= 0 then return end
+
+		HitHumanoidService.HitHumanoid(character, target, {
+			Damage = config.flashstepSpikeDamage,
+			DamageType = "Blunt",
+			TrueStun = config.flashstepKickHitstun,
+			EndSlam = true,
+			Aerial = { Action = "Stop", IncludeAttacker = true },
+			Slam = {
+				forwardVel = 0,
+				upVel = -math.abs(config.flashstepSpikeDownSpeed),
+				restitution = 0.05,
+				wallFriction = 0.9,
+				airDrag = 0.02,
+				maxTime = 5,
+				stuntime = config.flashstepSpikeStun,
+			},
+		})
+
+		NetworkService:FireAllClients("VFX/CameraShake", {
+			Preset = "Bump",
+			Origin = targetRoot.Position,
+			MaxDistance = 70,
+			Intensity = 0.8,
+			Frequency = 0.8,
+			Duration = 0.2,
+		})
+	end)
+end
+
+function MovementService:HandleFlashStepCTRL(data, player)
+	if not data then return end
+	local target = data.Target
+	if typeof(target) ~= "Instance" or not target:IsA("Model") then return end
+
+	local character = player.Character
+	if not character then return end
+	local root = character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not root or not humanoid or humanoid.Health <= 0 then return end
+
+	local world = workspace:FindFirstChild("_World")
+	local entities = world and world:FindFirstChild("Entities")
+	if not entities or not target:IsDescendantOf(entities) then return end
+	if target == character then return end
+
+	local targetHumanoid = target:FindFirstChildOfClass("Humanoid")
+	local targetRoot = target:FindFirstChild("HumanoidRootPart")
+	if not targetHumanoid or targetHumanoid.Health <= 0 or not targetRoot then return end
+	if (targetRoot.Position - root.Position).Magnitude > config.flashstepRange then return end
+
+	local targetKey = Players:GetPlayerFromCharacter(target) or target
+
+	local attackerKey = Players:GetPlayerFromCharacter(character) or character
+
+	local function isGrounded(root: BasePart, ignoreList: {Instance}): boolean
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = ignoreList
+
+		local result = workspace:Raycast(root.Position, Vector3.new(0, -3.5, 0), params)
+		return result ~= nil
+	end
+
+	if  StateMachineService:Has("Chasing", attackerKey) then
+
+		NetworkService:FireAllClients("VFX/Sound", {
+			SoundID = "rbxassetid://81348956678463",
+			Volume = 1,
+			Pitch = 1.5,
+			IsGlobal = false,
+		})
+
+		self:HandleAerialKick(player, character, root, humanoid, target, targetRoot)
+		return
+	end
+
+	if StateMachineService:Has("Laying", targetKey) then
+
+		NetworkService:FireAllClients("VFX/Sound", {
+			SoundID = "rbxassetid://81348956678463",
+			Volume = 1,
+			Pitch = 1.5,
+			IsGlobal = false,
+		})
+
+		self:HandleSpikeKick(player, character, root, humanoid, target, targetRoot)
+		return
+	end
+
+	if not hasFlashstep(player) then return end
+
+	if not StateValidation:CanDash(player) then return end
+	if CooldownService:IsOnCD(player, "FlashStepCTRL") then return end
+
+	if not EnergyService:SpendEnergy(character, config.flashstepEnergyCost) then return end
+
+	NetworkService:FireAllClients("VFX/Sound", {
+		SoundID = "rbxassetid://81348956678463",
+		Volume = 1,
+		Pitch = 1.5,
+		IsGlobal = false,
+	})
+
+	CooldownService:SetCD(player, "FlashStepCTRL", config.flashstepApproachCooldown)
+	StateMachineService:Add("FlashstepCritWindow", player, config.flashstepCritWindow or 0.5)
+
+	playFlashstepBurst(character)
+
+	local totalTime = config.flashstepWindup + 0.1
+	StateMachineService:Add("Flashstep", player, totalTime)
+	StateMachineService:Add("Dash", player, totalTime)
+	StateMachineService:Add("Iframe", player, config.flashstepTargetIframeTime)
+	setCharacterInvisible(character, true)
+
+	local direction = targetRoot.Position - root.Position
+	direction = Vector3.new(direction.X, 0, direction.Z)
+	direction = if direction.Magnitude > 0.001 then direction.Unit else root.CFrame.LookVector
+
+	local previousCanCollide = root.CanCollide
+	root.CanCollide = false
+
+	local velocity = Instance.new("BodyVelocity")
+	velocity.Name = "FSCTRL_BV"
+	velocity.MaxForce = Vector3.new(math.huge, 0, math.huge)
+	velocity.Velocity = direction * config.flashstepWindupSpeed
+	velocity.Parent = root
+
+	local finished = false
+	local function finish()
+		if finished then return end
+		finished = true
+
+		HitHumanoidService.HitHumanoid(character, target, {
+			Damage = config.flashstepKickDamage,
+			DamageType = "Blunt",
+			TrueStun = config.flashstepKickHitstun,
+		})
+
+		if velocity and velocity.Parent then velocity:Destroy() end
+
+		if not character.Parent or not root.Parent or humanoid.Health <= 0 then
+			root.CanCollide = previousCanCollide
+			setCharacterInvisible(character, false)
+			StateMachineService:Remove("Flashstep", player)
+			return
+		end
+
+		root.CanCollide = previousCanCollide
+
+		if targetRoot.Parent and target.Parent then
+			local behindPosition = (targetRoot.CFrame * CFrame.new(0, 0, config.flashstepBehindOffset)).Position
+			root.CFrame = CFrame.new(behindPosition, Vector3.new(targetRoot.Position.X, behindPosition.Y, targetRoot.Position.Z))
+		end
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+
+		setCharacterInvisible(character, false)
+		StateMachineService:Remove("Flashstep", player)
+
+		NetworkService:FireAllClients("VFX/Sound", {
+			Target = character,
+			SoundID = "rbxassetid://108156925383225",
+			Volume = 0.7,
+			Pitch = 1.15,
+			IsGlobal = false,
+		})
+		NetworkService:FireAllClients("Action/VFX", {
+			VFX = "ClonePlayer",
+			Data = {
+				Target = character,
+				Duration = 0.3,
+				FadeOutTime = 0.2,
+				Trans = 0.85,
+				HighlightFillColor = Color3.fromRGB(0, 0, 0),
+				HighlightFillTrans = 0.2,
+				HighlightOutlineColor = Color3.fromRGB(0, 0, 0),
+				HighlightOutlineTrans = 0.2,
+			}
+		})
+	end
+
+	local elapsed = 0
+	local heartbeatConnection
+	heartbeatConnection = RunService.Heartbeat:Connect(function(dt)
+		if finished then
+			if heartbeatConnection then heartbeatConnection:Disconnect() end
+
+			return
+		end
+
+		elapsed += dt
+
+		if not character.Parent or not root.Parent or humanoid.Health <= 0 or elapsed >= config.flashstepWindup then
+			if heartbeatConnection then heartbeatConnection:Disconnect() end
+
+			finish()
+			return
+		end
+
+		if targetRoot.Parent then
+			local dist = (targetRoot.Position - root.Position).Magnitude
+			if dist <= config.flashstepArriveDistance then
+				if heartbeatConnection then heartbeatConnection:Disconnect() end
+				finish()
+				return
+			end
+		end
+	end)
+end
+
+function MovementService:HandleAerialKick(player, character, root, humanoid, target, targetRoot)
+	if CooldownService:IsOnCD(player, "FlashStepCTRL2") then return end
+	if not EnergyService:SpendEnergy(character, config.flashstepEnergyCost) then return end
+	StateMachineService:Add("FlashstepCritWindow", player, config.flashstepCritWindow or 0.5)
+	CooldownService:SetCD(player, "FlashStepCTRL2", config.flashstepAerialCooldown)
+	StateMachineService:Add("Iframe", player, config.flashstepTargetIframeTime)
+	local approach = root.Position - targetRoot.Position
+	approach = Vector3.new(approach.X, 0, approach.Z)
+	approach = if approach.Magnitude > 0.001 then approach.Unit else Vector3.new(0, 0, 1)
+	local kickPosition = targetRoot.Position
+		+ approach * config.flashstepKickHorizontalOffset
+		+ Vector3.new(0, config.flashstepKickAboveHeight, 0)
+	root.CFrame = CFrame.new(kickPosition, Vector3.new(targetRoot.Position.X, kickPosition.Y, targetRoot.Position.Z))
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	setCharacterInvisible(character, false)
+	playFlashstepBurst(character)
+
+	local kickTrack
+	pcall(function()
+		kickTrack = humanoid.Animator:LoadAnimation(movementAnimations.ForwardDash)
+		kickTrack.Priority = Enum.AnimationPriority.Action2
+		kickTrack:Play(0.05)
+	end)
+	NetworkService:FireAllClients("VFX/Sound", {
+		Target = character,
+		SoundID = "rbxassetid://108156925383225",
+		Volume = 1,
+		Pitch = 0.9,
+		IsGlobal = false,
+	})
+
+	task.delay(config.flashstepKickContact, function()
+		if not character.Parent or not root.Parent or humanoid.Health <= 0 then return end
+		if not target.Parent or not targetRoot.Parent then return end
+		local targetHumanoid = target:FindFirstChildOfClass("Humanoid")
+		if not targetHumanoid or targetHumanoid.Health <= 0 then return end
+
+		HitHumanoidService.HitHumanoid(character, target, {
+			Damage = config.flashstepKickDamage,
+			DamageType = "Blunt",
+			TrueStun = config.flashstepKickHitstun,
+			EndSlam = true,
+			Aerial = {
+				Action = "Start",
+				Height = config.flashstepAerialHeight,
+				Duration = config.flashstepAerialDuration,
+				IncludeAttacker = true,
+			},
+		})
+
+		NetworkService:FireAllClients("VFX/CameraShake", {
+			Preset = "Bump",
+			Origin = targetRoot.Position,
+			MaxDistance = 60,
+			Intensity = 0.6,
+			Frequency = 0.6,
+			Duration = 0.15,
+		})
+	end)
+end
+
+function MovementService:HandleDash(data, player, skillStep)
+ NetworkService=NetworkService or require(game.ServerScriptService.Scripts.Services.NetworkService)
+ CooldownService=CooldownService or require(game.ServerScriptService.Scripts.Services.CooldownService)
+ StateMachineService=StateMachineService or require(game.ServerScriptService.Scripts.Services.StatemachineService)
+ DataService=DataService or require(game.ReplicatedStorage.Scripts.Packages.DataService).server
+	if not data then return end
+
+	local isRagdolled = StateMachineService:Has("Ragdoll", player)
+	if not StateValidation:CanDashOrCancel(player) then return end
+
+	if CooldownService:IsOnCD(player, "Dash") then return end
+	CooldownService:SetCD(player, "Dash", config.dashCooldown)
+
+	local track
+
+	local direction = data.Direction
+	local dashAnimation
+	if direction == "W" then
+		dashAnimation = movementAnimations.ForwardDash
+	elseif direction == "S" then
+		dashAnimation = movementAnimations.BackDash
+	elseif direction == "A" then
+		dashAnimation = movementAnimations.LeftDash
+	elseif direction == "D" then
+		dashAnimation = movementAnimations.RightDash
+	end
+
+	if not dashAnimation then return end
+
+	local character = player.Character
+	local isFlashstep = skillStep ~= nil or hasFlashstep(player)
+	local dashDuration = config.dashIframeTime
+	local iframeDuration = config.dashIframeTime
+
+	if isFlashstep and sprintSessions[player] then
+
+		if not EnergyService:SpendEnergy(character, config.flashstepSprintEnergy) then
+			MovementService:StopSprint(player)
+		end
+	end
+
+	if isFlashstep then
+
+		task.spawn(function()
+			for i = 1, 8 do
+				NetworkService:FireAllClients("Action/VFX", {
+					VFX = "ClonePlayer",
+					Data = {
+						CastPosition = character.HumanoidRootPart.Position,
+						Target      =  character,
+						Duration    = 0.2,
+						FadeOutTime = 0.2,
+						Trans       = 0.9,
+						HighlightFillColor    = Color3.fromRGB(0, 0, 0),
+						HighlightFillTrans    = 0.2,
+						HighlightOutlineColor = Color3.fromRGB(0, 0, 0),
+						HighlightOutlineTrans = 0.2,
+					}
+				})
+
+				task.wait(0.05)
+			end
+		end)
+
+		local shakeSize = math.max(2,2,2)
+		local sizeScale = math.clamp(shakeSize / 8, 0.25, 1.75)
+
+		NetworkService:FireAllClients("VFX/CameraShake", {
+			Preset = "Bump",
+			Origin = character.HumanoidRootPart.Position,
+			MaxDistance = 50,
+			Intensity = sizeScale,
+			Frequency = sizeScale,
+			Duration = 0.1,
+		})
+
+		NetworkService:FireAllClients("VFX/MeshTween", {
+			FolderName = "Flashstep",
+			MeshName = "Shockwave",
+			StartPosition =  Vector3.new(character.HumanoidRootPart.Position.X, character.HumanoidRootPart.Position.Y - 2.3, character.HumanoidRootPart.Position.Z),
+			Orientation = Vector3.new(0, 0, 180),
+			RotationSpeed = Vector3.new(0, 360, 0),
+			StartSize = Vector3.new(8.415, 1, 9.599),
+			EndSize = Vector3.new(15.631, 1.25, 19.954),
+			StartTransparency = 0,
+			EndTransparency = 1,
+			Duration = 1,
+			SizeSpeed = Vector3.new(6,6,6),
+
+		})
+
+		NetworkService:FireAllClients("VFX/MeshTween", {
+			FolderName = "Flashstep",
+			MeshName = "Whirl",
+			StartPosition =  Vector3.new(character.HumanoidRootPart.Position.X, character.HumanoidRootPart.Position.Y - 0.014, character.HumanoidRootPart.Position.Z),
+			Orientation = Vector3.new(0, 0, 180),
+			RotationSpeed = Vector3.new(0, 360, 0),
+			StartSize = Vector3.new(7.09, 0.001, 7.09),
+			EndSize = Vector3.new(7.09, 7, 7.09),
+			StartTransparency = 0,
+			EndTransparency = 1,
+			Duration = 1.5,
+			SizeSpeed = Vector3.new(10,10,10),
+
+		})
+
+		NetworkService:FireAllClients("VFX/MeshTween", {
+			FolderName = "Flashstep",
+			MeshName = "Spike1",
+			StartPosition =  Vector3.new(character.HumanoidRootPart.Position.X, character.HumanoidRootPart.Position.Y - 0.014, character.HumanoidRootPart.Position.Z),
+			Orientation = Vector3.new(0,0,0),
+			RotationSpeed = Vector3.new(0, 360, 0),
+			StartSize = Vector3.new(5, 0.001, 5),
+			EndSize = Vector3.new(7.09, 7, 7.09),
+			StartTransparency = 0,
+			EndTransparency = 1,
+			Duration = 1,
+			SizeSpeed = Vector3.new(0,10,0),
+
+		})
+
+		NetworkService:FireAllClients("VFX/MeshTween", {
+			FolderName = "Flashstep",
+			MeshName = "Spike2",
+			StartPosition =  Vector3.new(character.HumanoidRootPart.Position.X, character.HumanoidRootPart.Position.Y - 0.014, character.HumanoidRootPart.Position.Z),
+			Orientation = Vector3.new(0,0,0),
+			RotationSpeed = Vector3.new(0, 360, 0),
+			StartSize = Vector3.new(8.368, 0.001, 8.368),
+			EndSize = Vector3.new(8.368, 8.368, 8.368),
+			StartTransparency = 0,
+			EndTransparency = 1,
+			Duration = 1,
+			SizeSpeed = Vector3.new(10,10,10),
+
+		})
+
+		task.wait(config.flashstepVfxLeadTime or 0.1)
+
+		dashDuration = config.flashstepDuration
+		iframeDuration = config.flashstepIframeTime
+
+		setCharacterInvisible(character, true)
+		StateMachineService:Add("Flashstep", player, dashDuration)
+
+		StateMachineService:Add("FlashstepCritWindow", player, config.flashstepCritWindow or 0.5)
+		NetworkService:FireAllClients("Action/VFX", {
+			VFX = "Flashstep",
+			Data = {
+				Target = character,
+				Duration = dashDuration,
+			}
+		})
+		task.delay(dashDuration, function()
+			if player.Parent and player.Character == character then
+				cleanupFlashstep(player, character)
+			else
+				setCharacterInvisible(character, false)
+			end
+		end)
+	else
+		track = character.Humanoid.Animator:LoadAnimation(dashAnimation)
+		dashDuration = track.Length
+		track.Priority = Enum.AnimationPriority.Action2
+		track:Play()
+
+		dashTracks[character] = track
+		track.Stopped:Once(function()
+			dashTracks[character] = nil
+		end)
+	end
+
+	StateMachineService:Add("Dash", player, dashDuration)
+	StateMachineService:Add("Iframe", player, iframeDuration)
+
+	if isFlashstep then
+
+		NetworkService:FireAllClients("VFX/Sound", {
+			Target   = character,
+			SoundID  = "rbxassetid://108156925383225",
+			Volume   = 0.1,
+			Pitch    = 1,
+			IsGlobal = false,
+		})
+
+	else
+		NetworkService:FireAllClients("VFX/Sound", {
+			Target   = character,
+			SoundID  = "rbxassetid://126251472196552",
+			Volume   = 0.5,
+			Pitch    = 1,
+			IsGlobal = false,
+		})
+
+	end
+
+	if isRagdolled then
+
+		NetworkService:FireAllClients("VFX/Sound", {
+			Target   = character,
+			SoundID  = "rbxassetid://17800012470",
+			Volume   = 1,
+			Pitch    = 1.2,
+			IsGlobal = false,
+		})
+
+		NetworkService:FireAllClients("Action/VFX", {
+			VFX = "Highlight",
+			Data = {
+				Target = character,
+				Variant = 0,
+				Duration = 0.5,
+			}
+		})
+
+		StateMachineService:Remove("Laying", player)
+
+		StateMachineService:Add("Iframe", player, 0.75)
+
+		RagdollService.RestoreCharacter(character)
+
+		task.delay(0.1,function()
+		NetworkService:FireAllClients("Movement", {
+			Request = isFlashstep and "Flashstep" or "Dash",
+			Target = character,
+			Direction = direction
+		})
+		end)
+	end
+
+	if skillStep and skillStep() then return true end
+ NetworkService:FireAllClients("Movement", {
+		Request = isFlashstep and "Flashstep" or "Dash",
+		Target = character,
+		Direction = direction
+	})
+ return true
+end
+
+local function setupNetworkListeners()
+
+	NetworkService.OnServerEvent("Combat/Run", function(data, player)
+		MovementService:HandleRun(data, player)
+	end)
+
+	NetworkService.OnServerEvent("Combat/Dash", function(data, player)
+		MovementService:HandleDash(data, player)
+	end)
+
+	NetworkService.OnServerEvent("Combat/FeintDash", function(data, player)
+		MovementService:HandleFient(data, player)
+	end)
+
+	NetworkService.OnServerEvent("Combat/FlashStepCTRL", function(data, player)
+		MovementService:HandleFlashStepCTRL(data, player)
+	end)
+
+	NetworkService.OnServerEvent("Combat/SprintBurst", function(data, player)
+		MovementService:HandleSprintBurst(data, player)
+	end)
+end
+
+function MovementService:Init()
+	NetworkService = require(game.ServerScriptService.Scripts.Services.NetworkService)
+	CooldownService = require(game.ServerScriptService.Scripts.Services.CooldownService)
+	StateMachineService = require(game.ServerScriptService.Scripts.Services.StatemachineService)
+	DataService = require(game.ReplicatedStorage.Scripts.Packages.DataService).server
+	setupNetworkListeners()
+	setupFlashstepGiver()
+
+	Players.PlayerRemoving:Connect(function(player)
+		MovementService:StopSprint(player)
+	end)
+	return self
+end
+
+return MovementService
